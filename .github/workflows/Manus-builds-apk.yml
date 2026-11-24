@@ -17,6 +17,44 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Extract uploaded source ZIP when source files are absent
+        shell: bash
+        run: |
+          if [[ -f package.json && -f package-lock.json ]]; then
+            echo "App source and npm lockfile are already at the repository root."
+            exit 0
+          fi
+          mapfile -t archives < <(find . -maxdepth 1 -type f -iname '*.zip' -print | sort)
+          if [[ "${#archives[@]}" -ne 1 ]]; then
+            echo "Expected one source ZIP at the repository root; found ${#archives[@]}." >&2
+            exit 1
+          fi
+          extract_dir="$(mktemp -d "${RUNNER_TEMP}/aniflip-source.XXXXXX")"
+          unzip -q "${archives[0]}" -d "$extract_dir"
+          source_root=""
+          while IFS= read -r -d '' package_file; do
+            candidate="$(dirname "$package_file")"
+            if [[ -f "$candidate/package-lock.json" ]]; then
+              if [[ -n "$source_root" ]]; then
+                echo "ZIP contains multiple npm project roots; cannot choose safely." >&2
+                exit 1
+              fi
+              source_root="$candidate"
+            fi
+          done < <(find "$extract_dir" -maxdepth 3 -type f -name package.json -print0)
+          if [[ -z "$source_root" ]]; then
+            echo "No package.json with package-lock.json found in the ZIP." >&2
+            exit 1
+          fi
+          cp -a "$source_root"/. "$GITHUB_WORKSPACE"/
+          rm -rf "$extract_dir"
+          for required in package.json package-lock.json app.json App.tsx; do
+            if [[ ! -f "$GITHUB_WORKSPACE/$required" ]]; then
+              echo "Missing required app file after extraction: $required" >&2
+              exit 1
+            fi
+          done
+          echo "AniFlip source extracted to the repository root."
 
       - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -52,6 +90,44 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Extract uploaded source ZIP when source files are absent
+        shell: bash
+        run: |
+          if [[ -f package.json && -f package-lock.json ]]; then
+            echo "App source and npm lockfile are already at the repository root."
+            exit 0
+          fi
+          mapfile -t archives < <(find . -maxdepth 1 -type f -iname '*.zip' -print | sort)
+          if [[ "${#archives[@]}" -ne 1 ]]; then
+            echo "Expected one source ZIP at the repository root; found ${#archives[@]}." >&2
+            exit 1
+          fi
+          extract_dir="$(mktemp -d "${RUNNER_TEMP}/aniflip-source.XXXXXX")"
+          unzip -q "${archives[0]}" -d "$extract_dir"
+          source_root=""
+          while IFS= read -r -d '' package_file; do
+            candidate="$(dirname "$package_file")"
+            if [[ -f "$candidate/package-lock.json" ]]; then
+              if [[ -n "$source_root" ]]; then
+                echo "ZIP contains multiple npm project roots; cannot choose safely." >&2
+                exit 1
+              fi
+              source_root="$candidate"
+            fi
+          done < <(find "$extract_dir" -maxdepth 3 -type f -name package.json -print0)
+          if [[ -z "$source_root" ]]; then
+            echo "No package.json with package-lock.json found in the ZIP." >&2
+            exit 1
+          fi
+          cp -a "$source_root"/. "$GITHUB_WORKSPACE"/
+          rm -rf "$extract_dir"
+          for required in package.json package-lock.json app.json App.tsx; do
+            if [[ ! -f "$GITHUB_WORKSPACE/$required" ]]; then
+              echo "Missing required app file after extraction: $required" >&2
+              exit 1
+            fi
+          done
+          echo "AniFlip source extracted to the repository root."
 
       - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
