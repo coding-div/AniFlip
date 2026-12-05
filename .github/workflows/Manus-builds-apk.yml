@@ -85,6 +85,7 @@ jobs:
 
   android-apk:
     name: Build installable Android APKs
+    needs: checks
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -162,18 +163,123 @@ jobs:
       - name: Generate Android project from Expo config
         run: CI=1 npx expo prebuild --platform android --clean --no-install
 
-      - name: Build debug development-client APK and release APK
+      - name: Record runner and generated Android build configuration
+        shell: bash
         run: |
+          mkdir -p diagnostics
+          {
+            echo "UTC: $(date --utc --iso-8601=seconds)"
+            uname -a
+            echo "CPU count: $(nproc)"
+            lscpu
+            echo "--- memory ---"
+            free -h
+            cat /proc/meminfo
+            echo "--- disk ---"
+            df -h / "$GITHUB_WORKSPACE"
+            echo "--- load ---"
+            cat /proc/loadavg
+            for pressure in /proc/pressure/cpu /proc/pressure/memory /proc/pressure/io; do
+              if [[ -r "$pressure" ]]; then echo "--- $pressure ---"; cat "$pressure"; fi
+            done
+            echo "--- generated android/gradle.properties ---"
+            cat android/gradle.properties
+          } | tee diagnostics/prebuild-host.txt
+          for url in https://github.com/ https://repo.maven.apache.org/maven2/; do
+            curl --location --silent --show-error --output /dev/null \
+              --connect-timeout 10 --max-time 20 \
+              --write-out "$url -> HTTP %{http_code}; connect %{time_connect}s; total %{time_total}s\n" \
+              "$url" || echo "NETWORK_CHECK_FAILED: $url"
+          done
+
+      - name: Build Debug APK for arm64 with runner telemetry
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/diagnostics"
+          python3 -u - <<'PY' &
+          import datetime
+          import os
+          import subprocess
+          import time
+
+          out_path = os.path.join(os.environ["GITHUB_WORKSPACE"], "diagnostics", "telemetry.log")
+          urls = ["https://github.com/", "https://repo.maven.apache.org/maven2/"]
+
+          def emit(message, output):
+              print(message, flush=True)
+              output.write(message + "\n")
+
+          with open(out_path, "a", buffering=1) as output:
+              sample = 0
+              while True:
+                  emit("--- sample UTC " + datetime.datetime.now(datetime.timezone.utc).isoformat() + " ---", output)
+                  try:
+                      mem = {}
+                      with open("/proc/meminfo") as source:
+                          for line in source:
+                              key, value = line.split(":", 1)
+                              if key in ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree"):
+                                  mem[key] = value.strip()
+                      emit("memory " + str(mem), output)
+                      with open("/proc/loadavg") as source:
+                          emit("loadavg " + source.read().strip(), output)
+                      for name in ("cpu", "memory", "io"):
+                          path = "/proc/pressure/" + name
+                          if os.path.isfile(path):
+                              with open(path) as source:
+                                  emit("pressure " + name + " " + source.read().strip().replace("\n", " | "), output)
+                      ps = subprocess.run(
+                          ["ps", "-eo", "pid,ppid,rss,pcpu,comm", "--sort=-rss"],
+                          capture_output=True, text=True, check=False
+                      )
+                      emit("top RSS processes:\n" + "\n".join(ps.stdout.splitlines()[:8]), output)
+                      if sample % 4 == 0:
+                          for url in urls:
+                              check = subprocess.run(
+                                  ["curl", "--silent", "--show-error", "--output", "/dev/null",
+                                   "--connect-timeout", "5", "--max-time", "8",
+                                   "--write-out", "%{http_code} %{time_connect}s %{time_total}s", url],
+                                  capture_output=True, text=True, check=False
+                              )
+                              emit("network " + url + " " + (check.stdout.strip() or check.stderr.strip()) +
+                                   " rc=" + str(check.returncode), output)
+                  except Exception as error:
+                      emit("telemetry error: " + repr(error), output)
+                  sample += 1
+                  time.sleep(15)
+          PY
+          monitor_pid=$!
+          trap 'kill "$monitor_pid" 2>/dev/null || true; wait "$monitor_pid" 2>/dev/null || true' EXIT
           chmod +x android/gradlew
           cd android
-          ./gradlew --no-daemon :app:assembleDebug :app:assembleRelease
+          ./gradlew --no-daemon --max-workers=2 \
+            -PreactNativeArchitectures=arm64-v8a \
+            :app:assembleDebug --stacktrace \
+            2>&1 | tee "$GITHUB_WORKSPACE/diagnostics/gradle-arm64-debug.log"
 
-      - name: Upload APK artifacts
+      - name: Check available kernel memory-pressure evidence
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p diagnostics
+          if sudo -n dmesg --ctime > diagnostics/dmesg.txt 2> diagnostics/dmesg-error.txt; then
+            if grep -iE 'out of memory|oom' diagnostics/dmesg.txt > diagnostics/oom-indicators.txt; then
+              cat diagnostics/oom-indicators.txt
+            else
+              echo "No OOM-related kernel lines found in the available buffer."
+            fi
+          else
+            echo "Kernel log unavailable; see diagnostics/dmesg-error.txt."
+          fi
+
+      - name: Upload Debug APK and diagnostics
+        if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: aniflip-android-${{ github.sha }}
+          name: aniflip-arm64-debug-diagnostics-${{ github.sha }}
           path: |
             android/app/build/outputs/apk/debug/app-debug.apk
-            android/app/build/outputs/apk/release/app-release.apk
-          if-no-files-found: error
+            diagnostics/
+          if-no-files-found: warn
           retention-days: 14
