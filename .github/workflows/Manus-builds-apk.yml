@@ -184,6 +184,9 @@ jobs:
             done
             echo "--- generated android/gradle.properties ---"
             cat android/gradle.properties
+            echo "--- requested native build concurrency limits ---"
+            echo "CMAKE_BUILD_PARALLEL_LEVEL=1"
+            echo "Gradle: --max-workers=1 --no-parallel"
           } | tee diagnostics/prebuild-host.txt
           for url in https://github.com/ https://repo.maven.apache.org/maven2/; do
             curl --location --silent --show-error --output /dev/null \
@@ -234,6 +237,11 @@ jobs:
                           capture_output=True, text=True, check=False
                       )
                       emit("top RSS processes:\n" + "\n".join(ps.stdout.splitlines()[:8]), output)
+                      process_names = subprocess.run(
+                          ["ps", "-eo", "comm="], capture_output=True, text=True, check=False
+                      )
+                      clang_count = sum(1 for name in process_names.stdout.splitlines() if name.strip() == "clang++")
+                      emit("active clang++ process count: " + str(clang_count), output)
                       if sample % 4 == 0:
                           for url in urls:
                               check = subprocess.run(
@@ -252,8 +260,9 @@ jobs:
           monitor_pid=$!
           trap 'kill "$monitor_pid" 2>/dev/null || true; wait "$monitor_pid" 2>/dev/null || true' EXIT
           chmod +x android/gradlew
+          export CMAKE_BUILD_PARALLEL_LEVEL=1
           cd android
-          ./gradlew --no-daemon --max-workers=2 \
+          ./gradlew --no-daemon --max-workers=1 --no-parallel \
             -PreactNativeArchitectures=arm64-v8a \
             :app:assembleDebug --stacktrace \
             2>&1 | tee "$GITHUB_WORKSPACE/diagnostics/gradle-arm64-debug.log"
